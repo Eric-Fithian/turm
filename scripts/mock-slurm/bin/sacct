@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+root_dir="$(cd -- "$script_dir/../../.." && pwd)"
+log_dir="$root_dir/scripts/mock-slurm/logs"
+job_dir="$root_dir/scripts/mock-slurm/jobs"
+mkdir -p "$log_dir" "$job_dir"
+
+if [[ ! -f "$log_dir/job-9901.out" ]]; then
+    printf 'Training complete.\nFinal loss: 0.082\n' >"$log_dir/job-9901.out"
+fi
+if [[ ! -f "$log_dir/job-9901.err" ]]; then
+    printf 'Checkpoint saved.\n' >"$log_dir/job-9901.err"
+fi
+if [[ ! -f "$log_dir/job-9902.out" ]]; then
+    printf 'Evaluation started.\n' >"$log_dir/job-9902.out"
+fi
+
+if [[ "$*" == *SubmitLine* ]]; then
+    job_id=""
+    while (($#)); do
+        case "$1" in
+        --jobs)
+            job_id="${2:-}"
+            shift 2
+            ;;
+        *)
+            shift
+            ;;
+        esac
+    done
+    case "$job_id" in
+    9901)
+        printf 'sbatch --account mock %s|\n' "$job_dir/completed.sbatch"
+        ;;
+    9902)
+        printf 'sbatch --wrap=hostname|\n'
+        ;;
+    *)
+        printf '|\n'
+        ;;
+    esac
+    exit 0
+fi
+
+printf '%s\n' \
+"9901|completed-train|mock|debug|COMPLETED|00:17:42|01:00:00|cpu=4,mem=8G|node01|2026-03-03T11:00:00|2026-03-03T11:17:42|${log_dir}/job-9901.out|${log_dir}/job-9901.err|${root_dir}|${USER:-mock}" \
+"9902|failed-eval|mock|debug|FAILED|00:03:11|00:30:00|cpu=2,mem=4G|node02|2026-03-02T09:00:00|2026-03-02T09:03:11|${log_dir}/job-9902.out|(null)|${root_dir}|${USER:-mock}"

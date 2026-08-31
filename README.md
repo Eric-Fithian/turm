@@ -6,6 +6,8 @@
 
 A TUI for [Slurm](https://slurm.schedmd.com/), which provides a convenient way to manage your cluster jobs.
 
+This fork also shows the current user's five most recent terminal jobs from the past 30 days via `sacct`. Recent jobs are dimmed below the live queue; pass `--recent 0` to disable history or `--recent N` to change its size. Press `o` to cycle through combined logs, stdout, and stderr, and `s` to view the selected job's submit script.
+
 <img alt="turm demo" src="https://github.com/user-attachments/assets/7daade50-def3-4bf8-bf12-df311438094e" width="100%" />
 
 `turm` accepts the same options as `squeue` (see [man squeue](https://slurm.schedmd.com/squeue.html#SECTION_OPTIONS)). Use `turm --help` to get a list of all available options. For example, to show only your own jobs, sorted by descending job ID, including all job states (i.e., including completed and failed jobs):
@@ -64,7 +66,7 @@ turm completion fish | source
 
 ## How it works
 
-`turm` obtains information about jobs by parsing the output of `squeue`.
+`turm` obtains live job information by parsing the output of `squeue` and recent terminal job information from `sacct`.
 The reason for this is that `squeue` is available on all Slurm clusters, and running it periodically is not too expensive for the Slurm controller ( particularly when [filtering by user](https://slurm.schedmd.com/squeue.html#OPT_user)).
 In contrast, Slurm's C API is unstable, and Slurm's REST API is not always available and can be costly for the Slurm controller.
 Another advantage is that we get free support for the exact same CLI flags as `squeue`, which users are already familiar with, for filtering and sorting the jobs.
@@ -74,14 +76,14 @@ Another advantage is that we get free support for the exact same CLI flags as `s
 TL;DR: `turm` ≈ `watch -n2 squeue` + `tail -f slurm-log.out`
 
 Special care has been taken to ensure that `turm` is as lightweight as possible in terms of its impact on the Slurm controller and its file I/O operations.
-The job queue is updated every two seconds by running `squeue`.
+The job queue is updated every two seconds by running `squeue`; recent accounting history is refreshed every 30 seconds.
 When there are many jobs in the queue, it is advisable to specify a single user to reduce the load on the Slurm controller (see [squeue --user](https://slurm.schedmd.com/squeue.html#OPT_user)).
 `turm` updates the currently displayed log file on every inotify modify notification, and it only reads the newly appended lines after the initial read.
 However, since inotify notifications are not supported for remote file systems, such as NFS, `turm` also polls the file for newly appended bytes every two seconds.
 
 ## Development without Slurm
 
-For local UI testing, this repository includes mocks for `squeue`, `scancel`, and `scontrol`:
+For local UI testing, this repository includes mocks for `squeue`, `sacct`, `scancel`, and `scontrol`:
 
 ```shell
 PATH=scripts/mock-slurm/bin:$PATH cargo run -- --me

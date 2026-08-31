@@ -42,11 +42,26 @@ pub enum ScrollAnchor {
     Bottom,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum OutputFileView {
     #[default]
+    Combined,
     Stdout,
     Stderr,
+    Script,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum JobSource {
+    Queue,
+    Recent,
+}
+
+#[derive(Clone, Copy)]
+pub enum JobOutputKind {
+    Stdout,
+    Stderr,
+    Script,
 }
 
 pub struct App {
@@ -54,12 +69,16 @@ pub struct App {
     dialog: Option<Dialog>,
     jobs: Vec<Job>,
     job_list_state: ListState,
-    job_output: Result<String, FileWatcherError>,
+    job_stdout: Result<String, FileWatcherError>,
+    job_stderr: Result<String, FileWatcherError>,
+    job_script: Result<String, FileWatcherError>,
     job_output_anchor: ScrollAnchor,
     job_output_offset: u16,
     job_output_wrap: bool,
     _job_watcher: JobWatcherHandle,
-    job_output_watcher: FileWatcherHandle,
+    job_stdout_watcher: FileWatcherHandle,
+    job_stderr_watcher: FileWatcherHandle,
+    job_script_watcher: FileWatcherHandle,
     // sender: Sender<AppMessage>,
     receiver: Receiver<AppMessage>,
     input_receiver: Receiver<std::io::Result<Event>>,
@@ -70,6 +89,7 @@ pub struct App {
     pending_input_event: Option<Event>,
 }
 
+#[derive(Clone)]
 pub struct Job {
     pub job_id: String,
     pub array_id: String,
@@ -87,11 +107,13 @@ pub struct Job {
     pub nodelist: String,
     pub stdout: Option<PathBuf>,
     pub stderr: Option<PathBuf>,
+    pub submit_script: Option<PathBuf>,
     pub command: String,
+    pub source: JobSource,
 }
 
 impl Job {
-    fn id(&self) -> String {
+    pub(crate) fn id(&self) -> String {
         match self.array_step.as_ref() {
             Some(array_step) => format!("{}_{}", self.array_id, array_step),
             None => self.job_id.clone(),
@@ -101,7 +123,8 @@ impl Job {
 
 pub enum AppMessage {
     Jobs(Vec<Job>),
-    JobOutput(Result<String, FileWatcherError>),
+    JobOutput(JobOutputKind, Result<String, FileWatcherError>),
+    Fatal(String),
     Key(KeyEvent),
     MouseClick(usize),
     MouseWheel {
@@ -132,6 +155,7 @@ impl App {
         slurm_refresh_rate: u64,
         file_refresh_rate: u64,
         squeue_args: Vec<String>,
+        recent_jobs: usize,
     ) -> App {
         let (sender, receiver) = unbounded();
         Self {
@@ -142,15 +166,29 @@ impl App {
                 sender.clone(),
                 Duration::from_secs(slurm_refresh_rate),
                 squeue_args,
+                recent_jobs,
             ),
             job_list_state: ListState::default(),
-            job_output: Ok("".to_string()),
+            job_stdout: Ok("".to_string()),
+            job_stderr: Ok("".to_string()),
+            job_script: Ok("".to_string()),
             job_output_anchor: ScrollAnchor::Bottom,
             job_output_offset: 0,
             job_output_wrap: false,
-            job_output_watcher: FileWatcherHandle::new(
+            job_stdout_watcher: FileWatcherHandle::new(
                 sender.clone(),
                 Duration::from_secs(file_refresh_rate),
+                JobOutputKind::Stdout,
+            ),
+            job_stderr_watcher: FileWatcherHandle::new(
+                sender.clone(),
+                Duration::from_secs(file_refresh_rate),
+                JobOutputKind::Stderr,
+            ),
+            job_script_watcher: FileWatcherHandle::new(
+                sender.clone(),
+                Duration::from_secs(file_refresh_rate),
+                JobOutputKind::Script,
             ),
             // sender,
             receiver,
@@ -302,7 +340,12 @@ impl App {
                     self.job_list_state.select_first();
                 }
             }
-            AppMessage::JobOutput(content) => self.job_output = content,
+            AppMessage::JobOutput(kind, content) => match kind {
+                JobOutputKind::Stdout => self.job_stdout = content,
+                JobOutputKind::Stderr => self.job_stderr = content,
+                JobOutputKind::Script => self.job_script = content,
+            },
+            AppMessage::Fatal(error) => panic!("{error}"),
             AppMessage::Key(key) => {
                 if self.dialog.is_some() {
                     let mut close_dialog = false;
@@ -453,12 +496,12 @@ impl App {
                             self.job_output_anchor = ScrollAnchor::Bottom;
                         }
                         KeyCode::Char('c') => {
-                            if let Some(id) = self.selected_job_id() {
+                            if let Some(id) = self.selected_live_job_id() {
                                 self.dialog = Some(Dialog::ConfirmCancelJob(id));
                             }
                         }
                         KeyCode::Char('C') => {
-                            if let Some(id) = self.selected_job_id() {
+                            if let Some(id) = self.selected_live_job_id() {
                                 self.dialog = Some(Dialog::SelectCancelSignal {
                                     id,
                                     selected_signal: 0,
@@ -466,7 +509,10 @@ impl App {
                             }
                         }
                         KeyCode::Char('t') => {
-                            if let Some(job) = self.selected_job() {
+                            if let Some(job) = self
+                                .selected_job()
+                                .filter(|job| job.source == JobSource::Queue)
+                            {
                                 self.dialog = Some(Dialog::EditTimeLimit {
                                     id: job.id(),
                                     input: Input::new(job.time_limit.clone()),
@@ -475,9 +521,20 @@ impl App {
                         }
                         KeyCode::Char('o') => {
                             self.output_file_view = match self.output_file_view {
+                                OutputFileView::Combined | OutputFileView::Script => {
+                                    OutputFileView::Stdout
+                                }
                                 OutputFileView::Stdout => OutputFileView::Stderr,
-                                OutputFileView::Stderr => OutputFileView::Stdout,
+                                OutputFileView::Stderr => OutputFileView::Combined,
                             };
+                            self.reset_output_scroll();
+                        }
+                        KeyCode::Char('s') => {
+                            self.output_file_view = match self.output_file_view {
+                                OutputFileView::Script => OutputFileView::Combined,
+                                _ => OutputFileView::Script,
+                            };
+                            self.reset_output_scroll();
                         }
                         KeyCode::Char('w') => {
                             self.job_output_wrap = !self.job_output_wrap;
@@ -512,13 +569,16 @@ impl App {
         }
 
         // update
-        self.job_output_watcher
-            .set_file_path(self.job_list_state.selected().and_then(|i| {
-                self.jobs.get(i).and_then(|j| match self.output_file_view {
-                    OutputFileView::Stdout => j.stdout.clone(),
-                    OutputFileView::Stderr => j.stderr.clone(),
-                })
-            }));
+        let selected = self
+            .job_list_state
+            .selected()
+            .and_then(|index| self.jobs.get(index));
+        self.job_stdout_watcher
+            .set_file_path(selected.and_then(|job| job.stdout.clone()));
+        self.job_stderr_watcher
+            .set_file_path(selected.and_then(|job| job.stderr.clone()));
+        self.job_script_watcher
+            .set_file_path(selected.and_then(|job| job.submit_script.clone()));
     }
 
     fn ui(&mut self, f: &mut Frame) {
@@ -549,7 +609,8 @@ impl App {
             ("enter", "confirm"),
             ("c/C", "cancel/signal"),
             ("t", "set time limit"),
-            ("o", "toggle stdout/stderr"),
+            ("o", "cycle combined/stdout/stderr"),
+            ("s", "toggle submit script"),
             ("w", "toggle text wrap"),
         ];
         let blue_style = Style::default().fg(Color::Blue);
@@ -591,7 +652,7 @@ impl App {
             .jobs
             .iter()
             .map(|j| {
-                ListItem::new(Line::from(vec![
+                let item = ListItem::new(Line::from(vec![
                     Span::styled(
                         format!(
                             "{:<max$.max$}",
@@ -622,13 +683,24 @@ impl App {
                     ),
                     Span::raw(" "),
                     Span::raw(&j.name),
-                ]))
+                ]));
+                if j.source == JobSource::Recent {
+                    item.style(Style::default().add_modifier(Modifier::DIM))
+                } else {
+                    item
+                }
             })
             .collect();
+        let live_count = self
+            .jobs
+            .iter()
+            .filter(|job| job.source == JobSource::Queue)
+            .count();
+        let recent_count = self.jobs.len().saturating_sub(live_count);
         let job_list = List::new(jobs)
             .block(
                 Block::default()
-                    .title(format!("─Jobs ({})", self.jobs.len()))
+                    .title(format!("─Jobs ({live_count} live + {recent_count} recent)"))
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
                     .border_style(if self.dialog.is_some() {
@@ -657,6 +729,12 @@ impl App {
                 Span::raw(" "),
                 Span::raw(&j.state),
             ];
+            if j.source == JobSource::Recent {
+                state_spans.push(Span::styled(
+                    " recent",
+                    Style::default().add_modifier(Modifier::DIM),
+                ));
+            }
             if j.state == "PENDING" {
                 state_spans.extend([
                     Span::styled(" Start ", Style::default().fg(Color::Yellow)),
@@ -690,25 +768,31 @@ impl App {
                 Span::raw(" "),
                 Span::raw(&j.tres),
             ]);
-            let ui_stdout_text = match self.output_file_view {
+            let artifact_label = match self.output_file_view {
+                OutputFileView::Combined => "Logs   ",
                 OutputFileView::Stdout => "stdout ",
                 OutputFileView::Stderr => "stderr ",
+                OutputFileView::Script => "Script ",
             };
-            let stdout = Line::from(vec![
-                Span::styled(ui_stdout_text, Style::default().fg(Color::Yellow)),
-                Span::raw(" "),
-                Span::raw(
-                    match self.output_file_view {
-                        OutputFileView::Stdout => &j.stdout,
-                        OutputFileView::Stderr => &j.stderr,
+            let artifact_path = match self.output_file_view {
+                OutputFileView::Combined => match (&j.stdout, &j.stderr) {
+                    (Some(stdout), Some(stderr)) if stdout != stderr => {
+                        format!("{} | {}", stdout.display(), stderr.display())
                     }
-                    .as_ref()
-                    .map(|p| p.to_str().unwrap_or_default())
-                    .unwrap_or_default(),
-                ),
+                    (Some(path), _) | (_, Some(path)) => path.display().to_string(),
+                    (None, None) => String::new(),
+                },
+                OutputFileView::Stdout => display_path(&j.stdout),
+                OutputFileView::Stderr => display_path(&j.stderr),
+                OutputFileView::Script => display_path(&j.submit_script),
+            };
+            let artifact = Line::from(vec![
+                Span::styled(artifact_label, Style::default().fg(Color::Yellow)),
+                Span::raw(" "),
+                Span::raw(artifact_path),
             ]);
 
-            Text::from(vec![state, name, command, nodes, tres, stdout])
+            Text::from(vec![state, name, command, nodes, tres, artifact])
         });
         let job_detail = Paragraph::new(job_detail.unwrap_or_default()).block(
             Block::default()
@@ -724,8 +808,10 @@ impl App {
         let log_title = Line::from(vec![
             Span::raw("─"),
             Span::raw(match self.output_file_view {
+                OutputFileView::Combined => "combined logs",
                 OutputFileView::Stdout => "stdout",
                 OutputFileView::Stderr => "stderr",
+                OutputFileView::Script => "submit script",
             }),
             Span::styled(
                 match self.job_output_anchor {
@@ -752,16 +838,17 @@ impl App {
         //     "".to_string()
         // });
 
-        let log = match self.job_output.as_deref() {
-            Ok(s) => Paragraph::new(fit_text(
-                s,
+        let output = self.current_output();
+        let log = match output.as_deref() {
+            Ok(output) => Paragraph::new(fit_text(
+                output,
                 log_block.inner(log_area).height as usize,
                 log_block.inner(log_area).width as usize,
                 self.job_output_anchor,
                 self.job_output_offset as usize,
                 self.job_output_wrap,
             )),
-            Err(e) => Paragraph::new(e.to_string())
+            Err(error) => Paragraph::new(error.to_string())
                 .style(Style::default().fg(Color::Red))
                 .wrap(Wrap { trim: true }),
         }
@@ -1018,8 +1105,36 @@ impl App {
             .and_then(|i| self.jobs.get(i))
     }
 
-    fn selected_job_id(&self) -> Option<String> {
-        self.selected_job().map(Job::id)
+    fn selected_live_job_id(&self) -> Option<String> {
+        self.selected_job()
+            .filter(|job| job.source == JobSource::Queue)
+            .map(Job::id)
+    }
+
+    fn reset_output_scroll(&mut self) {
+        self.job_output_anchor = ScrollAnchor::Bottom;
+        self.job_output_offset = 0;
+    }
+
+    fn current_output(&self) -> Result<String, String> {
+        let Some(job) = self.selected_job() else {
+            return Ok(String::new());
+        };
+        match self.output_file_view {
+            OutputFileView::Combined => {
+                if job.stdout.is_some() && job.stdout == job.stderr {
+                    return output_for_path("stdout + stderr", &job.stdout, &self.job_stdout);
+                }
+                let stdout = output_for_path("stdout", &job.stdout, &self.job_stdout)?;
+                let stderr = output_for_path("stderr", &job.stderr, &self.job_stderr)?;
+                Ok(format!("{stdout}\n\n{stderr}"))
+            }
+            OutputFileView::Stdout => output_for_path("stdout", &job.stdout, &self.job_stdout),
+            OutputFileView::Stderr => output_for_path("stderr", &job.stderr, &self.job_stderr),
+            OutputFileView::Script => {
+                output_for_path("submit script", &job.submit_script, &self.job_script)
+            }
+        }
     }
 
     fn focus_next_panel(&mut self) {
@@ -1097,6 +1212,26 @@ impl App {
                 self.job_output_offset = self.job_output_offset.saturating_add(delta)
             }
         }
+    }
+}
+
+fn display_path(path: &Option<PathBuf>) -> String {
+    path.as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default()
+}
+
+fn output_for_path(
+    label: &str,
+    path: &Option<PathBuf>,
+    output: &Result<String, FileWatcherError>,
+) -> Result<String, String> {
+    let Some(path) = path else {
+        return Ok(format!("── {label}: not configured ──"));
+    };
+    match output {
+        Ok(content) => Ok(format!("── {label}: {} ──\n{content}", path.display())),
+        Err(error) => Err(format!("{}: {error}", path.display())),
     }
 }
 

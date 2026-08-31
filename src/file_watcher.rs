@@ -13,7 +13,7 @@ use crossbeam::{
 };
 use notify::{RecursiveMode, Watcher, event::ModifyKind};
 
-use crate::app::AppMessage;
+use crate::app::{AppMessage, JobOutputKind};
 
 struct FileReader {
     content_sender: Sender<io::Result<String>>,
@@ -30,6 +30,7 @@ struct FileWatcher {
     file_path: Option<PathBuf>,
     watching: bool, // Whether notify watch was successfully started for file_path
     interval: Duration,
+    output_kind: JobOutputKind,
 }
 pub enum FileWatcherMessage {
     FilePath(Option<PathBuf>),
@@ -57,6 +58,7 @@ impl FileWatcher {
         app: Sender<AppMessage>,
         receiver: Receiver<FileWatcherMessage>,
         interval: Duration,
+        output_kind: JobOutputKind,
     ) -> Self {
         FileWatcher {
             app,
@@ -64,6 +66,7 @@ impl FileWatcher {
             file_path: None,
             watching: false,
             interval,
+            output_kind,
         }
     }
 
@@ -120,7 +123,10 @@ impl FileWatcher {
                         }
                     }
                     self.app
-                        .send(AppMessage::JobOutput(res.map_err(FileWatcherError::File)))
+                        .send(AppMessage::JobOutput(
+                            self.output_kind,
+                            res.map_err(FileWatcherError::File),
+                        ))
                         .unwrap();
                 }
             }
@@ -171,9 +177,9 @@ impl FileReader {
 }
 
 impl FileWatcherHandle {
-    pub fn new(app: Sender<AppMessage>, interval: Duration) -> Self {
+    pub fn new(app: Sender<AppMessage>, interval: Duration, output_kind: JobOutputKind) -> Self {
         let (sender, receiver) = unbounded();
-        let mut actor = FileWatcher::new(app, receiver, interval);
+        let mut actor = FileWatcher::new(app, receiver, interval, output_kind);
         thread::spawn(move || actor.run());
 
         Self {

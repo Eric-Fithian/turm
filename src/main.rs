@@ -37,6 +37,10 @@ struct Cli {
     #[arg(long, value_name = "SECONDS", default_value_t = 2)]
     file_refresh: u64,
 
+    /// Number of recently completed jobs to show below live jobs. Set to 0 to disable.
+    #[arg(long, value_name = "JOBS", default_value_t = 5)]
+    recent: usize,
+
     /// squeue arguments
     #[command(flatten)]
     squeue_args: SqueueArgs,
@@ -133,6 +137,7 @@ fn run_app<B: Backend<Error = io::Error>>(terminal: &mut Terminal<B>, args: Cli)
         args.slurm_refresh,
         args.file_refresh,
         args.squeue_args.to_vec(),
+        args.recent,
     );
     thread::spawn(move || input_loop(input_tx));
     app.run(terminal)

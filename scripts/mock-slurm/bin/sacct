@@ -45,5 +45,5 @@ if [[ "$*" == *SubmitLine* ]]; then
 fi
 
 printf '%s\n' \
-"9901|completed-train|mock|debug|COMPLETED|00:17:42|01:00:00|cpu=4,mem=8G|node01|2026-03-03T11:00:00|2026-03-03T11:17:42|${log_dir}/job-9901.out|${log_dir}/job-9901.err|${root_dir}|${USER:-mock}" \
-"9902|failed-eval|mock|debug|FAILED|00:03:11|00:30:00|cpu=2,mem=4G|node02|2026-03-02T09:00:00|2026-03-02T09:03:11|${log_dir}/job-9902.out|(null)|${root_dir}|${USER:-mock}"
+"9901|completed-train|mock|standard_hopper|COMPLETED|00:17:42|01:00:00|cpu=4,mem=8G,gres/gpu=2|node01|2026-03-03T11:00:00|2026-03-03T11:17:42|${log_dir}/job-9901.out|${log_dir}/job-9901.err|${root_dir}|${USER:-mock}" \
+"9902|failed-eval|mock|standard_l40s|FAILED|00:03:11|00:30:00|cpu=2,mem=4G,gres/gpu=1|node02|2026-03-02T09:00:00|2026-03-02T09:03:11|${log_dir}/job-9902.out|(null)|${root_dir}|${USER:-mock}"

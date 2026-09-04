@@ -57,6 +57,43 @@ pub enum JobSource {
     Recent,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum JobSection {
+    Running,
+    Queued,
+    DependencyNeverSatisfied,
+    Recent,
+}
+
+impl JobSection {
+    fn index(self) -> usize {
+        match self {
+            Self::Running => 0,
+            Self::Queued => 1,
+            Self::DependencyNeverSatisfied => 2,
+            Self::Recent => 3,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Running => "RUNNING",
+            Self::Queued => "QUEUED",
+            Self::DependencyNeverSatisfied => "DEPENDENCY NEVER SATISFIED",
+            Self::Recent => "RECENT",
+        }
+    }
+
+    fn style(self) -> Style {
+        match self {
+            Self::Running => Style::default().fg(Color::Green),
+            Self::Queued => Style::default().fg(Color::Yellow),
+            Self::DependencyNeverSatisfied => Style::default().fg(Color::Red),
+            Self::Recent => Style::default().add_modifier(Modifier::DIM),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum JobOutputKind {
     Stdout,
@@ -98,7 +135,6 @@ pub struct Job {
     pub state: String,
     pub state_compact: String,
     pub reason: Option<String>,
-    pub user: String,
     pub time: String,
     pub time_limit: String,
     pub start_time: String,
@@ -119,6 +155,50 @@ impl Job {
             None => self.job_id.clone(),
         }
     }
+
+    pub(crate) fn section(&self) -> JobSection {
+        if self.source == JobSource::Recent {
+            JobSection::Recent
+        } else if self.reason.as_deref() == Some("DependencyNeverSatisfied") {
+            JobSection::DependencyNeverSatisfied
+        } else if self.state == "PENDING" {
+            JobSection::Queued
+        } else {
+            JobSection::Running
+        }
+    }
+
+    fn short_partition(&self) -> String {
+        self.partition
+            .replace('*', "")
+            .replace("interactive", "int")
+            .replace("standard", "std")
+            .replace("hopper", "hop")
+    }
+
+    fn gpu_count(&self) -> u64 {
+        let entries: Vec<_> = self.tres.split(',').map(str::trim).collect();
+        let generic_count = entries
+            .iter()
+            .filter_map(|entry| entry.strip_prefix("gres/gpu="))
+            .map(parse_tres_count)
+            .sum::<u64>();
+        if generic_count > 0 {
+            return generic_count;
+        }
+        entries
+            .iter()
+            .filter_map(|entry| entry.strip_prefix("gres/gpu:"))
+            .filter_map(|entry| entry.rsplit_once('=').map(|(_, count)| count))
+            .map(parse_tres_count)
+            .sum()
+    }
+}
+
+fn parse_tres_count(count: &str) -> u64 {
+    count
+        .parse()
+        .unwrap_or_else(|_| panic!("invalid GPU count in Slurm TRES: {count}"))
 }
 
 pub enum AppMessage {
@@ -634,13 +714,21 @@ impl App {
 
         // Jobs
         let max_id_len = self.jobs.iter().map(|j| j.id().len()).max().unwrap_or(0);
-        let max_user_len = self.jobs.iter().map(|j| j.user.len()).max().unwrap_or(0);
+        let short_partitions: Vec<_> = self.jobs.iter().map(Job::short_partition).collect();
         let max_partition_len = self
             .jobs
             .iter()
-            .map(|j| j.partition.len())
+            .map(Job::short_partition)
+            .map(|partition| partition.len())
             .max()
             .unwrap_or(0);
+        let gpu_counts: Vec<_> = self.jobs.iter().map(Job::gpu_count).collect();
+        let max_gpu_len = gpu_counts
+            .iter()
+            .map(|gpus| gpus.to_string().len())
+            .max()
+            .unwrap_or(4)
+            .max(4);
         let max_time_len = self.jobs.iter().map(|j| j.time.len()).max().unwrap_or(0);
         let max_state_compact_len = self
             .jobs
@@ -648,11 +736,28 @@ impl App {
             .map(|j| j.state_compact.len())
             .max()
             .unwrap_or(0);
+        let mut section_counts = [0usize; 4];
+        for job in &self.jobs {
+            section_counts[job.section().index()] += 1;
+        }
         let jobs: Vec<ListItem> = self
             .jobs
             .iter()
-            .map(|j| {
-                let item = ListItem::new(Line::from(vec![
+            .enumerate()
+            .map(|(index, j)| {
+                let section = j.section();
+                let mut lines = Vec::new();
+                if self.is_section_start(index) {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "── {} ({})",
+                            section.title(),
+                            section_counts[section.index()]
+                        ),
+                        section.style().add_modifier(Modifier::BOLD),
+                    )));
+                }
+                lines.push(Line::from(vec![
                     Span::styled(
                         format!(
                             "{:<max$.max$}",
@@ -668,13 +773,17 @@ impl App {
                     ),
                     Span::raw(" "),
                     Span::styled(
-                        format!("{:<max$.max$}", j.partition, max = max_partition_len),
+                        format!(
+                            "{:<max$.max$}",
+                            short_partitions[index],
+                            max = max_partition_len
+                        ),
                         Style::default().fg(Color::Blue),
                     ),
                     Span::raw(" "),
                     Span::styled(
-                        format!("{:<max$.max$}", j.user, max = max_user_len),
-                        Style::default().fg(Color::Green),
+                        format!("{:>max$}", gpu_counts[index], max = max_gpu_len),
+                        Style::default().fg(Color::Magenta),
                     ),
                     Span::raw(" "),
                     Span::styled(
@@ -684,6 +793,7 @@ impl App {
                     Span::raw(" "),
                     Span::raw(&j.name),
                 ]));
+                let item = ListItem::new(Text::from(lines));
                 if j.source == JobSource::Recent {
                     item.style(Style::default().add_modifier(Modifier::DIM))
                 } else {
@@ -691,16 +801,10 @@ impl App {
                 }
             })
             .collect();
-        let live_count = self
-            .jobs
-            .iter()
-            .filter(|job| job.source == JobSource::Queue)
-            .count();
-        let recent_count = self.jobs.len().saturating_sub(live_count);
         let job_list = List::new(jobs)
             .block(
                 Block::default()
-                    .title(format!("─Jobs ({live_count} live + {recent_count} recent)"))
+                    .title("─Jobs · ST JOBID PART GPUS TIME NAME")
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
                     .border_style(if self.dialog.is_some() {
@@ -1173,6 +1277,14 @@ impl App {
         self.job_list_state.scroll_up_by(self.job_list_height / 2);
     }
 
+    fn is_section_start(&self, index: usize) -> bool {
+        index == 0 || self.jobs[index - 1].section() != self.jobs[index].section()
+    }
+
+    fn job_item_height(&self, index: usize) -> usize {
+        1 + usize::from(self.is_section_start(index))
+    }
+
     fn job_index_at(&self, column: u16, row: u16) -> Option<usize> {
         if self.jobs.is_empty() {
             return None;
@@ -1187,9 +1299,18 @@ impl App {
             return None;
         }
 
-        let row_in_list = (row - inner.y) as usize;
-        let index = self.job_list_state.offset().saturating_add(row_in_list);
-        (index < self.jobs.len()).then_some(index)
+        let mut row_in_list = (row - inner.y) as usize;
+        for index in self.job_list_state.offset()..self.jobs.len() {
+            let item_height = self.job_item_height(index);
+            if row_in_list < item_height {
+                if self.is_section_start(index) && row_in_list == 0 {
+                    return None;
+                }
+                return Some(index);
+            }
+            row_in_list -= item_height;
+        }
+        None
     }
 
     fn scroll_job_output_down_by(&mut self, delta: u16) {
@@ -1339,6 +1460,71 @@ fn execute_command(mut command: Command, command_label: String) -> Result<(), Co
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_job(state: &str, reason: Option<&str>, source: JobSource, tres: &str) -> Job {
+        Job {
+            job_id: "123".to_string(),
+            array_id: "123".to_string(),
+            array_step: None,
+            name: "test-job".to_string(),
+            state: state.to_string(),
+            state_compact: state.to_string(),
+            reason: reason.map(str::to_string),
+            time: "00:00".to_string(),
+            time_limit: "01:00:00".to_string(),
+            start_time: "N/A".to_string(),
+            tres: tres.to_string(),
+            partition: "standard_hopper".to_string(),
+            nodelist: String::new(),
+            stdout: None,
+            stderr: None,
+            submit_script: None,
+            command: String::new(),
+            source,
+        }
+    }
+
+    #[test]
+    fn groups_jobs_in_display_order() {
+        let running = sample_job("RUNNING", None, JobSource::Queue, "");
+        let queued = sample_job("PENDING", Some("Resources"), JobSource::Queue, "");
+        let blocked = sample_job(
+            "PENDING",
+            Some("DependencyNeverSatisfied"),
+            JobSource::Queue,
+            "",
+        );
+        let recent = sample_job("COMPLETED", None, JobSource::Recent, "");
+
+        assert!(running.section() < queued.section());
+        assert!(queued.section() < blocked.section());
+        assert!(blocked.section() < recent.section());
+    }
+
+    #[test]
+    fn abbreviates_partition_names() {
+        let job = sample_job("RUNNING", None, JobSource::Queue, "");
+        assert_eq!(job.short_partition(), "std_hop");
+    }
+
+    #[test]
+    fn reports_requested_gpu_count_without_double_counting_typed_tres() {
+        let job = sample_job(
+            "PENDING",
+            None,
+            JobSource::Queue,
+            "cpu=16,gres/gpu=4,gres/gpu:h200=4",
+        );
+        assert_eq!(job.gpu_count(), 4);
+
+        let typed_only = sample_job(
+            "PENDING",
+            None,
+            JobSource::Queue,
+            "gres/gpu:h200=2,gres/gpu:l40s=1",
+        );
+        assert_eq!(typed_only.gpu_count(), 3);
+    }
 
     #[test]
     fn test_chunked_string() {

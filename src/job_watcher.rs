@@ -145,7 +145,7 @@ impl JobWatcher {
     ];
     const SACCT_FORMAT: &'static str = concat!(
         "JobID%64,JobName%256,Account%128,Partition%128,State%64,",
-        "Elapsed%64,Timelimit%64,AllocTRES%1024,NodeList%1024,Start%64,End%64,",
+        "Elapsed%64,Timelimit%64,ReqTRES%1024,NodeList%1024,Start%64,End%64,",
         "StdOut%1024,StdErr%1024,WorkDir%1024,User%128"
     );
     const SACCT_FIELD_COUNT: usize = 15;
@@ -200,6 +200,7 @@ impl JobWatcher {
                     .take(self.recent_limit)
                     .cloned(),
             );
+            jobs.sort_by_key(Job::section);
             if self.app.send(AppMessage::Jobs(jobs)).is_err() {
                 return;
             }
@@ -325,7 +326,6 @@ impl JobWatcher {
             state: parts[2].to_owned(),
             state_compact: parts[13].to_owned(),
             reason: usable_value(parts[14]).filter(|reason| reason != "None"),
-            user: user.to_owned(),
             time: parts[4].to_owned(),
             time_limit: parts[5].to_owned(),
             start_time: parts[6].to_owned(),
@@ -373,7 +373,6 @@ impl JobWatcher {
         let state = base_state(parts[4]);
         let nodelist = parts[8];
         let working_dir = parts[13];
-        let user = usable_value(parts[14]).unwrap_or_else(|| query_user.to_string());
         let (array_id, array_step) = job_id_parts(id);
         let array_task = array_step.clone().unwrap_or_else(|| "N/A".to_string());
 
@@ -386,7 +385,6 @@ impl JobWatcher {
                 state: state.to_owned(),
                 state_compact: compact_state(state).to_owned(),
                 reason: None,
-                user,
                 time: parts[5].to_owned(),
                 time_limit: parts[6].to_owned(),
                 start_time: parts[9].to_owned(),
